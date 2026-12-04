@@ -8,6 +8,8 @@ use App\Models\TransaksiSewa;
 use App\Models\User;
 use Database\Seeders\DatabaseSeeder;
 use Illuminate\Foundation\Testing\RefreshDatabase;
+use Illuminate\Http\UploadedFile;
+use Illuminate\Support\Facades\Storage;
 use Tests\TestCase;
 
 class RentalWorkflowTest extends TestCase
@@ -250,6 +252,8 @@ class RentalWorkflowTest extends TestCase
     public function test_an_admin_can_verify_a_customer_payment(): void
     {
         $this->seed(DatabaseSeeder::class);
+        $disk = config('filesystems.default');
+        Storage::fake($disk);
         $customer = User::factory()->create();
         $equipment = Peralatan::where('slug', 'traktor-roda-dua')->firstOrFail();
         $rental = $this->createRental($customer, $equipment);
@@ -258,11 +262,13 @@ class RentalWorkflowTest extends TestCase
             ->post(route('payments.store', $rental), [
                 'metode' => 'transfer',
                 'referensi' => 'BANK-REF-100',
+                'bukti_pembayaran' => UploadedFile::fake()->create('bukti-transfer.jpg', 1, 'image/jpeg'),
             ])
             ->assertRedirect();
 
         $payment = PembayaranSewa::firstOrFail();
         $this->assertSame('menunggu_verifikasi', $payment->status);
+        Storage::disk($disk)->assertExists($payment->bukti_pembayaran);
 
         $admin = User::factory()->create(['role' => 'admin']);
         $this->actingAs($admin)
@@ -273,6 +279,81 @@ class RentalWorkflowTest extends TestCase
             'id' => $rental->id,
             'status_pembayaran' => 'lunas',
         ]);
+    }
+
+    public function test_a_customer_can_submit_a_qris_payment_with_proof(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $disk = config('filesystems.default');
+        Storage::fake($disk);
+        $customer = User::factory()->create();
+        $equipment = Peralatan::where('slug', 'traktor-roda-dua')->firstOrFail();
+        $rental = $this->createRental($customer, $equipment);
+
+        $this->actingAs($customer)
+            ->get(route('dashboard'))
+            ->assertOk()
+            ->assertSee('QRIS')
+            ->assertDontSee('Tunai');
+
+        $this->actingAs($customer)
+            ->post(route('payments.store', $rental), [
+                'metode' => 'qris',
+                'referensi' => 'QRIS-REF-100',
+                'bukti_pembayaran' => UploadedFile::fake()->create('bukti-qris.jpg', 1, 'image/jpeg'),
+            ])
+            ->assertRedirect()
+            ->assertSessionHasNoErrors();
+
+        $payment = PembayaranSewa::firstOrFail();
+        $this->assertSame('qris', $payment->metode);
+        Storage::disk($disk)->assertExists($payment->bukti_pembayaran);
+    }
+
+    public function test_a_customer_cannot_submit_cash_as_a_payment_method(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $customer = User::factory()->create();
+        $equipment = Peralatan::where('slug', 'traktor-roda-dua')->firstOrFail();
+        $rental = $this->createRental($customer, $equipment);
+
+        $this->actingAs($customer)
+            ->post(route('payments.store', $rental), [
+                'metode' => 'tunai',
+            ])
+            ->assertSessionHasErrors('metode');
+
+        $this->assertDatabaseCount('pembayaran_sewa', 0);
+    }
+
+    public function test_a_duplicate_payment_reference_is_rejected_before_storing_proof(): void
+    {
+        $this->seed(DatabaseSeeder::class);
+        $disk = config('filesystems.default');
+        Storage::fake($disk);
+        $equipment = Peralatan::where('slug', 'traktor-roda-dua')->firstOrFail();
+        $firstRental = $this->createRental(User::factory()->create(), $equipment);
+        $firstRental->pembayaran()->create([
+            'metode' => 'transfer',
+            'jumlah' => $firstRental->total,
+            'referensi' => 'REF-DUPLICATE-100',
+            'status' => 'menunggu_verifikasi',
+        ]);
+        $customer = User::factory()->create();
+        $rental = $this->createRental($customer, $equipment);
+
+        $this->actingAs($customer)
+            ->post(route('payments.store', $rental), [
+                'metode' => 'qris',
+                'referensi' => 'REF-DUPLICATE-100',
+                'bukti_pembayaran' => UploadedFile::fake()->create('bukti-qris.jpg', 1, 'image/jpeg'),
+            ])
+            ->assertSessionHasErrors([
+                'referensi' => 'Nomor referensi tersebut sudah pernah digunakan.',
+            ]);
+
+        $this->assertDatabaseCount('pembayaran_sewa', 1);
+        Storage::disk($disk)->assertEmpty();
     }
 
     public function test_admin_return_inspection_sends_damaged_units_to_service(): void
